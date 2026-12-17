@@ -1,0 +1,484 @@
+use "std -> fs" from "fs"
+use "std -> strings" from "str"
+use "std -> conv" from "conv"
+use "std -> sys" from "sys"
+use "std -> map" from "map"
+use "std -> time" from "t"
+use "std -> process" from "process"
+use "std -> strview" from "sv"
+
+pub struct Proc is
+    pub pid: int
+    pub name: string
+    pub state: string
+    pub cpu: f64
+    pub mem_kb: int
+    pub threads: int
+end
+
+pub struct Disk is
+    pub dev: string
+    pub mount: string
+    pub fstype: string
+    pub total: int
+    pub used: int
+end
+
+pub struct Net is
+    pub name: string
+    pub rx_rate: f64
+    pub tx_rate: f64
+    pub rx_total: int
+    pub tx_total: int
+end
+
+pub struct Snapshot is
+    pub host: string
+    pub kernel: string
+    pub cpus: int
+    pub cpu_pct: f64
+    pub cores: [f64]
+    pub mem_total_kb: int
+    pub mem_used_kb: int
+    pub swap_total_kb: int
+    pub swap_used_kb: int
+    pub load1: f64
+    pub load5: f64
+    pub load15: f64
+    pub uptime_s: int
+    pub proc_count: int
+    pub procs: [Proc]
+    pub disks: [Disk]
+    pub nets: [Net]
+end
+
+pub struct Sampler is
+    pub prev_total: map::Map<string, int>
+    pub prev_idle: map::Map<string, int>
+    pub prev_ticks: map::Map<string, int>
+    pub prev_rx: map::Map<string, int>
+    pub prev_tx: map::Map<string, int>
+    pub last_ms: int
+    pub last_proc_ms: int
+    pub host: string
+    pub kernel: string
+end
+
+pub fn new_sampler() -> Sampler is
+    return Sampler {
+        prev_total: map::Map::new(), prev_idle: map::Map::new(), prev_ticks: map::Map::new(),
+        prev_rx: map::Map::new(), prev_tx: map::Map::new(), last_ms: 0, last_proc_ms: 0,
+        host: sys::hostname(), kernel: sys::kernel_version()
+    }
+end
+
+;; ── formatowanie ────────────────────────────────────────────────────────────
+pub fn f1(x: f64) -> string is
+    let mut v: f64 = x
+    if v < 0.0 is v = 0.0 end
+    let n: int = conv::float_to_int(v * 10.0 + 0.5)
+    return to_string(n / 10) + "." + to_string(n % 10)
+end
+
+pub fn human(nb: int) -> string is
+    let b: f64 = conv::int_to_float(nb)
+    if nb < 1024 is return to_string(nb) + " B" end
+    if nb < 1048576 is return f1(b / 1024.0) + " KiB" end
+    if nb < 1073741824 is return f1(b / 1048576.0) + " MiB" end
+    return f1(b / 1073741824.0) + " GiB"
+end
+
+pub fn human_kb(kb: int) -> string is return human(kb * 1024) end
+
+pub fn fmt_uptime(sec: int) -> string is
+    let d: int = sec / 86400
+    let h: int = (sec % 86400) / 3600
+    let m: int = (sec % 3600) / 60
+    if d > 0 is return to_string(d) + "d " + to_string(h) + "h " + to_string(m) + "m" end
+    if h > 0 is return to_string(h) + "h " + to_string(m) + "m" end
+    return to_string(m) + "m " + to_string(sec % 60) + "s"
+end
+
+;; Pliki w /proc zgłaszają rozmiar 0, więc fs::read zwraca puste dane — czytamy je jednym `cat`.
+fn cat(paths: [string]) -> string is return process::run_args("cat", paths) end
+
+fn lines_of(path: string) -> [string] is return str::split(cat([path]), "\n") end
+
+
+;; ── parser bez alokacji (std -> strview) ───────────────────────────────────
+;; Środowisko H# nie zwalnia stringów, a `str::split` kopiuje resztę tekstu przy każdym tokenie (kwadratowo),
+;; więc pliki /proc skanujemy po indeksach bajtów i tworzymy stringi tylko dla pól, które naprawdę zostają.
+;; Pliki w /proc mają rozmiar 0 (fs::read zwraca ""), dlatego czytamy je przez `cat`.
+fn cat(paths: [string]) -> string is return process::run_args("cat", paths) end
+
+fn is_sp(b: int) -> bool is return b == 32 || b == 9 end
+fn is_ws(b: int) -> bool is return b == 32 || b == 9 || b == 10 || b == 13 end
+
+fn skip_sp(v: sv::View, i: int) -> int is
+    let mut j: int = i
+    while j < v.len() && is_sp(v.byte(j)) is j = j + 1 end
+    return j
+end
+
+fn word_end(v: sv::View, i: int) -> int is
+    let mut j: int = i
+    while j < v.len() && !is_ws(v.byte(j)) is j = j + 1 end
+    return j
+end
+
+;; początek k-tego pola (od 0) w linii zaczynającej się od `ls`; -1 gdy brak
+fn field_start(v: sv::View, ls: int, k: int) -> int is
+    let mut i: int = ls
+    let mut idx: int = 0
+    while true is
+        i = skip_sp(v, i)
+        let b: int = v.byte(i)
+        if b == -1 || b == 10 || b == 13 is return -1 end
+        if idx == k is return i end
+        i = word_end(v, i)
+        idx = idx + 1
+    end
+    return -1
+end
+
+fn parse_int(v: sv::View, a: int, b: int) -> int is
+    let mut n: int = 0
+    let mut i: int = a
+    while i < b is
+        let c: int = v.byte(i)
+        if c >= 48 && c <= 57 is n = n * 10 + (c - 48) end
+        i = i + 1
+    end
+    return n
+end
+
+fn parse_f(v: sv::View, a: int, b: int) -> f64 is
+    let mut whole: int = 0
+    let mut frac: int = 0
+    let mut scale: f64 = 1.0
+    let mut dot: bool = false
+    let mut i: int = a
+    while i < b is
+        let c: int = v.byte(i)
+        if c == 46 is dot = true
+        elsif c >= 48 && c <= 57 is
+            if dot is
+                frac = frac * 10 + (c - 48)
+                scale = scale * 10.0
+            else
+                whole = whole * 10 + (c - 48)
+            end
+        end
+        i = i + 1
+    end
+    return conv::int_to_float(whole) + conv::int_to_float(frac) / scale
+end
+
+fn int_field(v: sv::View, ls: int, k: int) -> int is
+    let st: int = field_start(v, ls, k)
+    if st < 0 is return 0 end
+    return parse_int(v, st, word_end(v, st))
+end
+
+fn line_end(v: sv::View, ls: int) -> int is
+    let e: int = v.find_byte(10, ls)
+    if e < 0 is return v.len() end
+    return e
+end
+
+fn all_digits(e: string) -> bool is
+    let v: sv::View = sv::of(e)
+    if v.len() == 0 is return false end
+    let mut i: int = 0
+    while i < v.len() is
+        let c: int = v.byte(i)
+        if c < 48 || c > 57 is return false end
+        i = i + 1
+    end
+    return true
+end
+
+;; ── CPU ─────────────────────────────────────────────────────────────────────
+fn cpu_delta(s: Sampler, key: string, total: int, idle: int) -> f64 is
+    let pt: int = s.prev_total.get(key).unwrap_or(0)
+    let pi: int = s.prev_idle.get(key).unwrap_or(0)
+    s.prev_total.put(key, total)
+    s.prev_idle.put(key, idle)
+    let dt: int = total - pt
+    if pt == 0 || dt <= 0 is return 0.0 end
+    let busy: int = dt - (idle - pi)
+    return conv::int_to_float(busy) * 100.0 / conv::int_to_float(dt)
+end
+
+;; wynik: [ogółem, rdzeń0, rdzeń1, ...]
+fn read_cpu(s: Sampler) -> [f64] is
+    let v: sv::View = sv::of(cat(["/proc/stat"]))
+    let mut out: [f64] = []
+    let mut ls: int = 0
+    while ls < v.len() is
+        let le: int = line_end(v, ls)
+        if v.has_at(ls, "cpu") is
+            let key: string = v.slice(ls, word_end(v, ls)).to_string()
+            let mut total: int = 0
+            let mut k: int = 1
+            while k <= 8 is
+                total = total + int_field(v, ls, k)
+                k = k + 1
+            end
+            out.push(cpu_delta(s, key, total, int_field(v, ls, 4) + int_field(v, ls, 5)))
+        end
+        ls = le + 1
+    end
+    return out
+end
+
+;; ── pamięć ──────────────────────────────────────────────────────────────────
+fn meminfo_val(v: sv::View, key: string) -> int is
+    let mut ls: int = 0
+    while ls < v.len() is
+        let le: int = line_end(v, ls)
+        if v.has_at(ls, key) && v.byte(ls + key.len()) == 58 is return int_field(v, ls, 1) end
+        ls = le + 1
+    end
+    return 0
+end
+
+;; ── procesy ─────────────────────────────────────────────────────────────────
+fn state_str(b: int) -> string is
+    if b == 82 is return "R" end
+    if b == 83 is return "S" end
+    if b == 68 is return "D" end
+    if b == 90 is return "Z" end
+    if b == 84 is return "T" end
+    if b == 73 is return "I" end
+    return "?"
+end
+
+;; jedna paczka wyjścia `cat` (≤ 60 plików stat): jedna linia = jeden proces
+fn parse_stat_chunk(s: Sampler, old: map::Map<string, int>, text: string, elapsed_s: f64, page_kb: int, out: [Proc]) is
+    let v: sv::View = sv::of(text)
+    let mut ls: int = 0
+    while ls < v.len() is
+        let le: int = line_end(v, ls)
+        let open: int = v.find_byte(40, ls)
+        if open > ls && open < le is
+            let mut close: int = le - 1
+            while close > open && v.byte(close) != 41 is close = close - 1 end
+            if close > open is
+                let pid: string = v.slice(ls, open).trim().to_string()
+                let rest: int = close + 2
+                let ticks: int = int_field(v, rest, 11) + int_field(v, rest, 12)
+                s.prev_ticks.put(pid, ticks)
+                let prev: int = old.get(pid).unwrap_or(-1)
+                let mut cpu: f64 = 0.0
+                if prev >= 0 && elapsed_s > 0.0 is
+                    cpu = conv::int_to_float(ticks - prev) / elapsed_s
+                end
+                out.push(Proc {
+                    pid: conv::str_to_int(pid), name: v.slice(open + 1, close).to_string(),
+                    state: state_str(v.byte(field_start(v, rest, 0))), cpu: cpu,
+                    mem_kb: int_field(v, rest, 21) * page_kb, threads: int_field(v, rest, 17)
+                })
+            end
+        end
+        ls = le + 1
+    end
+end
+
+fn proc_dirs() -> [string] is
+    let mut pids: [string] = []
+    for e in fs::list_dir("/proc") is
+        if all_digits(e) is pids.push(e) end
+    end
+    return pids
+end
+
+fn read_procs(s: Sampler, pids: [string], now: int) -> [Proc] is
+    let mut out: [Proc] = []
+    let mut elapsed: f64 = 0.0
+    if s.last_proc_ms > 0 is elapsed = conv::int_to_float(now - s.last_proc_ms) / 1000.0 end
+    s.last_proc_ms = now
+    let old: map::Map<string, int> = s.prev_ticks
+    let fresh: map::Map<string, int> = map::Map::new()
+    s.prev_ticks = fresh
+    let page_kb: int = sys::page_size() / 1024
+    let mut paths: [string] = []
+    for pid in pids is
+        paths.push("/proc/" + pid + "/stat")
+        if paths.len() == 60 is
+            parse_stat_chunk(s, old, cat(paths), elapsed, page_kb, out)
+            paths = []
+        end
+    end
+    if paths.len() > 0 is parse_stat_chunk(s, old, cat(paths), elapsed, page_kb, out) end
+    return out
+end
+
+;; n najlepszych wg CPU albo pamięci (by_mem)
+pub fn top_procs(all: [Proc], by_mem: bool, n: int) -> [Proc] is
+    let mut used: [bool] = []
+    for p in all is used.push(false) end
+    let mut out: [Proc] = []
+    let mut k: int = 0
+    while k < n && k < all.len() is
+        let mut best: int = -1
+        let mut i: int = 0
+        while i < all.len() is
+            if !used[i] is
+                if best < 0 is best = i
+                elsif by_mem is
+                    if all[i].mem_kb > all[best].mem_kb is best = i end
+                else is
+                    if all[i].cpu > all[best].cpu is best = i end
+                end
+            end
+            i = i + 1
+        end
+        if best < 0 is break end
+        used[best] = true
+        out.push(all[best])
+        k = k + 1
+    end
+    return out
+end
+
+;; ── dyski ───────────────────────────────────────────────────────────────────
+fn read_disks() -> [Disk] is
+    let v: sv::View = sv::of(cat(["/proc/mounts"]))
+    let mut out: [Disk] = []
+    let mut seen: [string] = []
+    let mut ls: int = 0
+    while ls < v.len() is
+        let le: int = line_end(v, ls)
+        if v.has_at(ls, "/dev/") && !v.has_at(ls, "/dev/loop") is
+            let a: int = field_start(v, ls, 0)
+            let b: int = field_start(v, ls, 1)
+            let c: int = field_start(v, ls, 2)
+            if a >= 0 && b >= 0 && c >= 0 is
+                let dev: string = v.slice(a, word_end(v, a)).to_string()
+                let mut dup: bool = false
+                for d in seen is
+                    if d == dev is dup = true end
+                end
+                if !dup is
+                    seen.push(dev)
+                    let mount: string = v.slice(b, word_end(v, b)).to_string()
+                    let total: int = sys::disk_total(mount)
+                    let free: int = sys::disk_free(mount)
+                    if total > 0 is
+                        out.push(Disk { dev: dev, mount: mount, fstype: v.slice(c, word_end(v, c)).to_string(), total: total, used: total - free })
+                    end
+                end
+            end
+        end
+        ls = le + 1
+    end
+    return out
+end
+
+;; ── sieć ────────────────────────────────────────────────────────────────────
+fn read_nets(s: Sampler, elapsed_s: f64) -> [Net] is
+    let v: sv::View = sv::of(cat(["/proc/net/dev"]))
+    let mut out: [Net] = []
+    let mut ls: int = 0
+    let mut idx: int = 0
+    while ls < v.len() is
+        let le: int = line_end(v, ls)
+        idx = idx + 1
+        if idx > 2 is
+            let c: int = v.find_byte(58, ls)
+            if c > ls && c < le is
+                let name: string = v.slice(ls, c).trim().to_string()
+                if name != "lo" is
+                    let rx: int = int_field(v, c + 1, 0)
+                    let tx: int = int_field(v, c + 1, 8)
+                    let prx: int = s.prev_rx.get(name).unwrap_or(-1)
+                    let ptx: int = s.prev_tx.get(name).unwrap_or(-1)
+                    s.prev_rx.put(name, rx)
+                    s.prev_tx.put(name, tx)
+                    let mut rr: f64 = 0.0
+                    let mut tr: f64 = 0.0
+                    if prx >= 0 && elapsed_s > 0.0 is
+                        rr = conv::int_to_float(rx - prx) / elapsed_s
+                        tr = conv::int_to_float(tx - ptx) / elapsed_s
+                    end
+                    out.push(Net { name: name, rx_rate: rr, tx_rate: tr, rx_total: rx, tx_total: tx })
+                end
+            end
+        end
+        ls = le + 1
+    end
+    return out
+end
+
+;; ── całość ──────────────────────────────────────────────────────────────────
+;; with_procs = false: bez czytania /proc/<pid>/stat (tańsze); liczba procesów i tak jest aktualna
+pub fn sample(s: Sampler, with_procs: bool) -> Snapshot is
+    let now: int = t::now_ms()
+    let mut elapsed: f64 = 0.0
+    if s.last_ms > 0 is elapsed = conv::int_to_float(now - s.last_ms) / 1000.0 end
+    s.last_ms = now
+
+    let cpus: [f64] = read_cpu(s)
+    let mut total_pct: f64 = 0.0
+    let mut cores: [f64] = []
+    let mut i: int = 0
+    while i < cpus.len() is
+        if i == 0 is total_pct = cpus[0] else cores.push(cpus[i]) end
+        i = i + 1
+    end
+
+    let mi: sv::View = sv::of(cat(["/proc/meminfo"]))
+    let mt: int = meminfo_val(mi, "MemTotal")
+    let ma: int = meminfo_val(mi, "MemAvailable")
+    let stt: int = meminfo_val(mi, "SwapTotal")
+    let sf: int = meminfo_val(mi, "SwapFree")
+
+    let la: sv::View = sv::of(cat(["/proc/loadavg"]))
+    let mut l1: f64 = 0.0
+    let mut l5: f64 = 0.0
+    let mut l15: f64 = 0.0
+    let a0: int = field_start(la, 0, 0)
+    let a1: int = field_start(la, 0, 1)
+    let a2: int = field_start(la, 0, 2)
+    if a0 >= 0 && a1 >= 0 && a2 >= 0 is
+        l1 = parse_f(la, a0, word_end(la, a0))
+        l5 = parse_f(la, a1, word_end(la, a1))
+        l15 = parse_f(la, a2, word_end(la, a2))
+    end
+
+    let pids: [string] = proc_dirs()
+    let mut procs: [Proc] = []
+    if with_procs is procs = read_procs(s, pids, now) end
+    return Snapshot {
+        host: s.host, kernel: s.kernel, cpus: sys::cpu_count(),
+        cpu_pct: total_pct, cores: cores,
+        mem_total_kb: mt, mem_used_kb: mt - ma, swap_total_kb: stt, swap_used_kb: stt - sf,
+        load1: l1, load5: l5, load15: l15, uptime_s: sys::uptime(),
+        proc_count: pids.len(), procs: procs, disks: read_disks(), nets: read_nets(s, elapsed)
+    }
+end
+
+pub fn f1_to_int(x: f64) -> int is return conv::float_to_int(x) end
+
+pub fn pct_f(used: int, total: int) -> f64 is
+    if total <= 0 is return 0.0 end
+    return conv::int_to_float(used) * 100.0 / conv::int_to_float(total)
+end
+
+pub fn num_of(s: string) -> int is
+    if all_digits(s) is return conv::str_to_int(s) end
+    return 0
+end
+
+;; zużycie pamięci (RSS) tego procesu w KiB — środowisko H# nie zwalnia stringów, więc warto to pokazywać
+pub fn self_rss_kb() -> int is
+    let v: sv::View = sv::of(cat(["/proc/" + to_string(sys::get_pid()) + "/status"]))
+    let mut ls: int = 0
+    while ls < v.len() is
+        let le: int = line_end(v, ls)
+        if v.has_at(ls, "VmRSS:") is return int_field(v, ls, 1) end
+        ls = le + 1
+    end
+    return 0
+end
