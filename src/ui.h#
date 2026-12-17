@@ -1,0 +1,261 @@
+use "hlib -> gui" from "gui"
+
+;; ── dzieci ──────────────────────────────────────────────────────────────────
+pub fn kids() -> List_Element is return List_Element_new() end
+
+pub fn add(k: List_Element, e: Element) is
+    List_Element_push(k, e)
+    Element_free(e)
+end
+
+pub fn col(k: List_Element) -> Element is
+    let r: Element = column(k)
+    List_Element_free(k)
+    return r
+end
+
+pub fn rw(k: List_Element) -> Element is
+    let r: Element = row(k)
+    List_Element_free(k)
+    return r
+end
+
+;; ── liście ──────────────────────────────────────────────────────────────────
+pub fn txt(s: string) -> Element is return text(s) end
+pub fn cap(s: string) -> Element is return caption(s) end
+pub fn badge_of(s: string) -> Element is return badge(s) end
+pub fn spc() -> Element is return space() end
+pub fn btn(s: string) -> Element is return button(s) end
+
+pub fn bar(lo: f64, hi: f64, v: f64) -> Element is return progress_bar(lo, hi, v) end
+
+;; ── modyfikatory (konsumują `e`) ────────────────────────────────────────────
+pub fn bold(e: Element) -> Element is
+    let r: Element = Element_bold(e)
+    Element_free(e)
+    return r
+end
+
+pub fn size(e: Element, px: f64) -> Element is
+    let r: Element = Element_size(e, px)
+    Element_free(e)
+    return r
+end
+
+pub fn color(e: Element, c: int) -> Element is
+    let r: Element = Element_color(e, c)
+    Element_free(e)
+    return r
+end
+
+pub fn bg(e: Element, c: int) -> Element is
+    let r: Element = Element_background(e, c)
+    Element_free(e)
+    return r
+end
+
+pub fn pad(e: Element, px: f64) -> Element is
+    let r: Element = Element_padding(e, px)
+    Element_free(e)
+    return r
+end
+
+pub fn gap(e: Element, px: f64) -> Element is
+    let r: Element = Element_spacing(e, px)
+    Element_free(e)
+    return r
+end
+
+pub fn size_px(e: Element, w: f64, h: f64) -> Element is
+    let r: Element = Element_size_px(e, w, h)
+    Element_free(e)
+    return r
+end
+
+pub fn w_portion(e: Element, n: f64) -> Element is
+    let l: Length = portion(n)
+    let r: Element = Element_width(e, l)
+    Length_free(l)
+    Element_free(e)
+    return r
+end
+
+pub fn w_px(e: Element, px: f64) -> Element is
+    let l: Length = fixed(px)
+    let r: Element = Element_width(e, l)
+    Length_free(l)
+    Element_free(e)
+    return r
+end
+
+pub fn h_px(e: Element, px: f64) -> Element is
+    let l: Length = fixed(px)
+    let r: Element = Element_height(e, l)
+    Length_free(l)
+    Element_free(e)
+    return r
+end
+
+pub fn fill_w(e: Element) -> Element is
+    let r: Element = Element_fill_width(e)
+    Element_free(e)
+    return r
+end
+
+pub fn fill_h(e: Element) -> Element is
+    let r: Element = Element_fill_height(e)
+    Element_free(e)
+    return r
+end
+
+pub fn fill_all(e: Element) -> Element is
+    let r: Element = Element_fill_all(e)
+    Element_free(e)
+    return r
+end
+
+pub fn align_y(e: Element, a: int) -> Element is
+    let r: Element = Element_align_y(e, a)
+    Element_free(e)
+    return r
+end
+
+pub fn class(e: Element, c: string) -> Element is
+    let r: Element = Element_class(e, c)
+    Element_free(e)
+    return r
+end
+
+pub fn on_press(e: Element, msg: string) -> Element is
+    let r: Element = Element_on_press(e, msg)
+    Element_free(e)
+    return r
+end
+
+pub fn on_select(e: Element, msg: string) -> Element is
+    let r: Element = Element_on_select(e, msg)
+    Element_free(e)
+    return r
+end
+
+pub fn icon_on(e: Element, name: string) -> Element is
+    let r: Element = Element_with_icon(e, name)
+    Element_free(e)
+    return r
+end
+
+;; ── kontenery (konsumują dziecko) ───────────────────────────────────────────
+pub fn card_of(child: Element) -> Element is
+    let r: Element = card(child)
+    Element_free(child)
+    return r
+end
+
+pub fn box_of(child: Element) -> Element is
+    let r: Element = container(child)
+    Element_free(child)
+    return r
+end
+
+pub fn scroll(child: Element) -> Element is
+    let r: Element = scrollable(child)
+    Element_free(child)
+    return r
+end
+
+;; ── złożone widgety ─────────────────────────────────────────────────────────
+fn strs(items: [string]) -> List_Str is
+    let l: List_Str = List_Str_new()
+    for s in items is List_Str_push(l, s) end
+    return l
+end
+
+pub fn tabs_of(options: [string], selected: int) -> Element is
+    let l: List_Str = strs(options)
+    let r: Element = tabs(l, selected)
+    List_Str_free(l)
+    return r
+end
+
+;; tabela z kolumnami o stałej szerokości, wyrównana do lewej (table() z `gui` centruje komórki w przycisku wiersza)
+fn table_row(cells: [string], widths: [f64], bold_row: bool) -> Element is
+    let k: List_Element = kids()
+    let mut i: int = 0
+    while i < cells.len() && i < widths.len() is
+        let mut c: Element = txt(cells[i])
+        if bold_row is c = bold(c) end
+        add(k, w_px(no_wrap(c), widths[i]))
+        i = i + 1
+    end
+    return gap(rw(k), 8.0)
+end
+
+pub fn no_wrap(e: Element) -> Element is
+    let r: Element = Element_no_wrap(e)
+    Element_free(e)
+    return r
+end
+
+pub fn table_of(headers: [string], rows: [[string]], widths: [f64]) -> Element is
+    let body: List_Element = kids()
+    let mut n: int = 0
+    for r in rows is
+        let line: Element = pad_xy(table_row(r, widths, false), 12.0, 5.0)
+        if n % 2 == 0 is add(body, class(box_of(line), "table-row")) else add(body, box_of(line)) end
+        n = n + 1
+    end
+    let head: Element = class(fill_w(pad_xy(box_of(table_row(headers, widths, true)), 12.0, 8.0)), "table-head")
+    let page: List_Element = kids()
+    add(page, head)
+    add(page, fill_h(scroll(fill_w(col(body)))))
+    return col(page)
+end
+
+pub fn pad_xy(e: Element, x: f64, y: f64) -> Element is
+    let r: Element = Element_padding_xy(e, x, y)
+    Element_free(e)
+    return r
+end
+
+pub fn rgb_of(r: int, g: int, b: int) -> int is return rgb(r, g, b) end
+
+;; ── aplikacja ───────────────────────────────────────────────────────────────
+pub fn start(title: string, w: int, h: int, theme: string, tick_ms: int) -> App is
+    let app: App = app_new(title, w, h)
+    set_theme(app, theme)
+    App_set_tick_ms(app, tick_ms)
+    return app
+end
+
+pub fn set_theme(app: App, name: string) is
+    let t: Theme = theme_by_name(name)
+    App_set_theme(app, t)
+    Theme_free(t)
+end
+
+pub fn set_tick(app: App, ms: int) is App_set_tick_ms(app, ms) end
+
+pub fn running(app: App) -> bool is return App_running(app) end
+
+;; jedna klatka. List_Message_get zwraca uchwyt współdzielony z listą (zwolnienie go osobno = double free),
+;; dlatego zwalniamy tylko listę; wiadomości oddajemy jako zwykłe struktury H#.
+pub struct Msg is
+    pub id: string
+    pub idx: int
+end
+
+pub fn frame(app: App, root: Element) -> [Msg] is
+    let list: List_Message = App_frame1(app, root)
+    let n: int = List_Message_len(list)
+    let mut out: [Msg] = []
+    let mut i: int = 0
+    while i < n is
+        let m: Message = List_Message_get(list, i)
+        out.push(Msg { id: Message_get_id(m), idx: Message_get_idx(m) })
+        i = i + 1
+    end
+    List_Message_free(list)
+    return out
+end
+
+pub fn drop(e: Element) is Element_free(e) end
