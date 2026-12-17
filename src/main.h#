@@ -1,1 +1,370 @@
+mod sysinfo
+mod libs
+mod ui
+use "std -> env" from "env"
+use "std -> time" from "t"
+use "std -> process" from "process"
+use "hlib -> gui" from "gui"
 
+;; ── paleta ──────────────────────────────────────────────────────────────────
+fn c_ok() -> int is return ui::rgb_of(166, 227, 161) end
+fn c_warn() -> int is return ui::rgb_of(249, 226, 175) end
+fn c_bad() -> int is return ui::rgb_of(243, 139, 168) end
+fn c_info() -> int is return ui::rgb_of(137, 180, 250) end
+fn c_net() -> int is return ui::rgb_of(148, 226, 213) end
+
+fn level(pct: f64) -> int is
+    if pct >= 85.0 is return c_bad() end
+    if pct >= 60.0 is return c_warn() end
+    return c_ok()
+end
+
+;; ── klocki UI ───────────────────────────────────────────────────────────────
+fn big(s: string, color: int) -> Element is
+    return ui::color(ui::bold(ui::size(ui::txt(s), 26.0)), color)
+end
+
+fn metric(title: string, value: string, sub: string, pct: f64, color: int) -> Element is
+    let k: List_Element = ui::kids()
+    ui::add(k, ui::cap(title))
+    ui::add(k, big(value, color))
+    ui::add(k, ui::bar(0.0, 100.0, pct))
+    ui::add(k, ui::cap(sub))
+    return ui::w_portion(ui::pad(ui::card_of(ui::gap(ui::col(k), 6.0)), 14.0), 1.0)
+end
+
+fn panel(title: string, body: Element) -> Element is
+    let k: List_Element = ui::kids()
+    ui::add(k, ui::bold(ui::txt(title)))
+    ui::add(k, body)
+    return ui::fill_w(ui::pad(ui::card_of(ui::gap(ui::col(k), 10.0)), 14.0))
+end
+
+fn history(vals: [f64], color: int, h: f64) -> Element is
+    let k: List_Element = ui::kids()
+    for v in vals is
+        let mut bh: f64 = v * h / 100.0
+        if bh < 2.0 is bh = 2.0 end
+        ui::add(k, ui::bg(ui::size_px(ui::box_of(ui::spc()), 6.0, bh), color))
+    end
+    return ui::h_px(ui::align_y(ui::gap(ui::rw(k), 2.0), 2), h)
+end
+
+fn pill(label: string, msg: string, active: bool) -> Element is
+    let b: Element = ui::on_press(ui::btn(label), msg)
+    if active is return ui::class(b, "primary") end
+    return ui::class(b, "ghost")
+end
+
+;; ── stan widoku ─────────────────────────────────────────────────────────────
+pub struct View is
+    pub snap: sysinfo::Snapshot
+    pub tab: int
+    pub by_mem: bool
+    pub paused: bool
+    pub sel: int
+    pub theme: string
+    pub interval: int
+    pub self_kb: int
+    pub cpu_hist: [f64]
+    pub mem_hist: [f64]
+    pub rx_hist: [f64]
+    pub libs: [libs::LibInfo]
+    pub libs_scanned: bool
+end
+
+fn header(v: View) -> Element is
+    let k: List_Element = ui::kids()
+    ui::add(k, ui::icon_on(ui::bold(ui::size(ui::txt("LegendaryOS Monitor"), 20.0)), "cpu"))
+    ui::add(k, ui::fill_w(ui::spc()))
+    ui::add(k, ui::cap(v.snap.host + "  ·  " + v.snap.kernel + "  ·  uptime " + sysinfo::fmt_uptime(v.snap.uptime_s) + "  ·  monitor " + sysinfo::human_kb(v.self_kb)))
+    let mut pl: string = "Pauza"
+    if v.paused is pl = "Wznów" end
+    ui::add(k, pill(pl, "pause", v.paused))
+    ui::add(k, pill("Odświeżanie: " + to_string(v.interval / 1000) + " s", "interval", false))
+    ui::add(k, pill("Motyw: " + v.theme, "theme", false))
+    return ui::align_y(ui::gap(ui::rw(k), 12.0), 1)
+end
+
+fn view_overview(v: View) -> Element is
+    let s: sysinfo::Snapshot = v.snap
+    let mem_pct: f64 = sysinfo::pct_f(s.mem_used_kb, s.mem_total_kb)
+    let swap_pct: f64 = sysinfo::pct_f(s.swap_used_kb, s.swap_total_kb)
+    let cards: List_Element = ui::kids()
+    ui::add(cards, metric("CPU", sysinfo::f1(s.cpu_pct) + "%", to_string(s.cpus) + " rdzeni · load " + sysinfo::f1(s.load1) + " / " + sysinfo::f1(s.load5) + " / " + sysinfo::f1(s.load15), s.cpu_pct, level(s.cpu_pct)))
+    ui::add(cards, metric("Pamięć RAM", sysinfo::f1(mem_pct) + "%", sysinfo::human_kb(s.mem_used_kb) + " / " + sysinfo::human_kb(s.mem_total_kb), mem_pct, level(mem_pct)))
+    ui::add(cards, metric("Swap", sysinfo::f1(swap_pct) + "%", sysinfo::human_kb(s.swap_used_kb) + " / " + sysinfo::human_kb(s.swap_total_kb), swap_pct, level(swap_pct)))
+    ui::add(cards, metric("Procesy", to_string(s.proc_count), "uruchomione w systemie", 0.0, c_info()))
+
+    let hist: List_Element = ui::kids()
+    ui::add(hist, ui::w_portion(panel("CPU — ostatnie 60 s", history(v.cpu_hist, c_info(), 90.0)), 1.0))
+    ui::add(hist, ui::w_portion(panel("RAM — ostatnie 60 s", history(v.mem_hist, c_ok(), 90.0)), 1.0))
+
+    let cores: List_Element = ui::kids()
+    let mut i: int = 0
+    while i < s.cores.len() is
+        let c: List_Element = ui::kids()
+        ui::add(c, ui::w_px(ui::cap("CPU" + to_string(i)), 48.0))
+        ui::add(c, ui::fill_w(ui::bar(0.0, 100.0, s.cores[i])))
+        ui::add(c, ui::w_px(ui::txt(sysinfo::f1(s.cores[i]) + "%"), 56.0))
+        ui::add(cores, ui::align_y(ui::gap(ui::rw(c), 8.0), 1))
+        i = i + 1
+    end
+
+    let page: List_Element = ui::kids()
+    ui::add(page, ui::gap(ui::rw(cards), 12.0))
+    ui::add(page, ui::gap(ui::rw(hist), 12.0))
+    ui::add(page, panel("Rdzenie", ui::gap(ui::col(cores), 6.0)))
+    return ui::scroll(ui::gap(ui::col(page), 12.0))
+end
+
+fn view_procs(v: View) -> Element is
+    let shown: [sysinfo::Proc] = sysinfo::top_procs(v.snap.procs, v.by_mem, 40)
+    let mut rows: [[string]] = []
+    for p in shown is
+        rows.push([to_string(p.pid), p.name, p.state, sysinfo::f1(p.cpu), sysinfo::human_kb(p.mem_kb), to_string(p.threads)])
+    end
+    let bar: List_Element = ui::kids()
+    ui::add(bar, ui::cap("Sortuj:"))
+    ui::add(bar, pill("CPU", "sort:cpu", !v.by_mem))
+    ui::add(bar, pill("Pamięć", "sort:mem", v.by_mem))
+    ui::add(bar, ui::fill_w(ui::spc()))
+    ui::add(bar, ui::cap("Pokazano " + to_string(shown.len()) + " z " + to_string(v.snap.proc_count)))
+    let page: List_Element = ui::kids()
+    ui::add(page, ui::align_y(ui::gap(ui::rw(bar), 8.0), 1))
+    let tbl: Element = ui::table_of(["PID", "Nazwa", "Stan", "CPU %", "Pamięć", "Wątki"], rows, [70.0, 280.0, 60.0, 80.0, 110.0, 70.0])
+    ui::add(page, ui::fill_h(tbl))
+    return ui::fill_all(ui::gap(ui::col(page), 10.0))
+end
+
+fn view_disks(v: View) -> Element is
+    let page: List_Element = ui::kids()
+    for d in v.snap.disks is
+        let pct: f64 = sysinfo::pct_f(d.used, d.total)
+        let k: List_Element = ui::kids()
+        let top: List_Element = ui::kids()
+        ui::add(top, ui::bold(ui::txt(d.mount)))
+        ui::add(top, ui::cap(d.dev + " · " + d.fstype))
+        ui::add(top, ui::fill_w(ui::spc()))
+        ui::add(top, ui::color(ui::txt(sysinfo::f1(pct) + "%"), level(pct)))
+        ui::add(k, ui::gap(ui::rw(top), 10.0))
+        ui::add(k, ui::bar(0.0, 100.0, pct))
+        ui::add(k, ui::cap(sysinfo::human(d.used) + " użyte z " + sysinfo::human(d.total)))
+        ui::add(page, ui::fill_w(ui::pad(ui::card_of(ui::gap(ui::col(k), 6.0)), 14.0)))
+    end
+    if v.snap.disks.len() == 0 is ui::add(page, ui::cap("Brak zamontowanych partycji /dev/*")) end
+    return ui::scroll(ui::gap(ui::col(page), 10.0))
+end
+
+fn view_net(v: View) -> Element is
+    let page: List_Element = ui::kids()
+    for n in v.snap.nets is
+        let k: List_Element = ui::kids()
+        let top: List_Element = ui::kids()
+        ui::add(top, ui::bold(ui::txt(n.name)))
+        ui::add(top, ui::fill_w(ui::spc()))
+        ui::add(top, ui::color(ui::txt("↓ " + sysinfo::human(sysinfo::f1_to_int(n.rx_rate)) + "/s"), c_net()))
+        ui::add(top, ui::color(ui::txt("↑ " + sysinfo::human(sysinfo::f1_to_int(n.tx_rate)) + "/s"), c_info()))
+        ui::add(k, ui::gap(ui::rw(top), 16.0))
+        ui::add(k, ui::cap("odebrano łącznie " + sysinfo::human(n.rx_total) + " · wysłano łącznie " + sysinfo::human(n.tx_total)))
+        ui::add(page, ui::fill_w(ui::pad(ui::card_of(ui::gap(ui::col(k), 6.0)), 14.0)))
+    end
+    if v.snap.nets.len() == 0 is ui::add(page, ui::cap("Brak interfejsów sieciowych")) end
+    ui::add(page, panel("Pobieranie — ostatnie 60 s (skala względna)", history(v.rx_hist, c_net(), 80.0)))
+    return ui::scroll(ui::gap(ui::col(page), 10.0))
+end
+
+fn view_libs(v: View) -> Element is
+    let page: List_Element = ui::kids()
+    let bar: List_Element = ui::kids()
+    ui::add(bar, ui::bold(ui::txt("Archiwa .hlib — oficjalne hlib API (open + check_strict)")))
+    ui::add(bar, ui::fill_w(ui::spc()))
+    ui::add(bar, ui::icon_on(pill("Skanuj ponownie", "rescan", false), "refresh-cw"))
+    ui::add(page, ui::align_y(ui::gap(ui::rw(bar), 8.0), 1))
+    if !v.libs_scanned is
+        ui::add(page, ui::cap("Kliknij „Skanuj ponownie”, aby zweryfikować zainstalowane biblioteki."))
+    end
+    if v.libs_scanned && v.libs.len() == 0 is
+        ui::add(page, ui::cap("Nie znaleziono żadnych archiwów .hlib."))
+    end
+    for l in v.libs is
+        let k: List_Element = ui::kids()
+        let top: List_Element = ui::kids()
+        ui::add(top, ui::bold(ui::txt(l.name + " " + l.version)))
+        ui::add(top, ui::badge_of(l.language))
+        ui::add(top, ui::fill_w(ui::spc()))
+        let mut cl: int = c_bad()
+        if l.ok is cl = c_ok() end
+        ui::add(top, ui::color(ui::txt(l.note), cl))
+        ui::add(k, ui::gap(ui::rw(top), 10.0))
+        ui::add(k, ui::cap(l.path))
+        ui::add(k, ui::cap(to_string(l.artifacts) + " artefaktów · " + to_string(l.exports) + " eksportów"))
+        ui::add(page, ui::fill_w(ui::pad(ui::card_of(ui::gap(ui::col(k), 4.0)), 14.0)))
+    end
+    return ui::scroll(ui::gap(ui::col(page), 10.0))
+end
+
+fn build(v: View) -> Element is
+    let page: List_Element = ui::kids()
+    ui::add(page, header(v))
+    ui::add(page, ui::on_select(ui::tabs_of(["Przegląd", "Procesy", "Dyski", "Sieć", "Biblioteki hlib"], v.tab), "tab"))
+    let mut body: Element = view_overview(v)
+    if v.tab == 1 is
+        ui::drop(body)
+        body = view_procs(v)
+    end
+    if v.tab == 2 is
+        ui::drop(body)
+        body = view_disks(v)
+    end
+    if v.tab == 3 is
+        ui::drop(body)
+        body = view_net(v)
+    end
+    if v.tab == 4 is
+        ui::drop(body)
+        body = view_libs(v)
+    end
+    ui::add(page, ui::fill_h(body))
+    return ui::fill_all(ui::pad(ui::gap(ui::col(page), 12.0), 16.0))
+end
+
+;; ── historia: okno przesuwne 60 próbek ──────────────────────────────────────
+fn push_hist(h: [f64], x: f64) -> [f64] is
+    let mut out: [f64] = []
+    let mut start: int = 0
+    if h.len() >= 60 is start = h.len() - 59 end
+    let mut i: int = start
+    while i < h.len() is
+        out.push(h[i])
+        i = i + 1
+    end
+    let mut y: f64 = x
+    if y > 100.0 is y = 100.0 end
+    out.push(y)
+    return out
+end
+
+fn theme_next(cur: string) -> string is
+    if cur == "dark" is return "nord" end
+    if cur == "nord" is return "dracula" end
+    if cur == "dracula" is return "tokyo" end
+    if cur == "tokyo" is return "light" end
+    return "dark"
+end
+
+;; ── tryb tekstowy: legendaryos-monitor --dump ──────────────────────────────
+fn dump() is
+    let s: sysinfo::Sampler = sysinfo::new_sampler()
+    let a: sysinfo::Snapshot = sysinfo::sample(s, true)
+    t::sleep_ms(1000)
+    let b: sysinfo::Snapshot = sysinfo::sample(s, true)
+    write("host " + b.host + " · jądro " + b.kernel + " · rdzenie " + to_string(b.cpus))
+    write("CPU " + sysinfo::f1(b.cpu_pct) + "% · RAM " + sysinfo::human_kb(b.mem_used_kb) + "/" + sysinfo::human_kb(b.mem_total_kb) + " · load " + sysinfo::f1(b.load1) + " · uptime " + sysinfo::fmt_uptime(b.uptime_s))
+    write("procesów: " + to_string(b.proc_count) + " (odczytanych: " + to_string(b.procs.len()) + ")")
+    for p in sysinfo::top_procs(b.procs, false, 5) is
+        write("  " + to_string(p.pid) + " " + p.name + " " + sysinfo::f1(p.cpu) + "% " + sysinfo::human_kb(p.mem_kb))
+    end
+    for d in b.disks is write("  " + d.mount + " " + sysinfo::human(d.used) + "/" + sysinfo::human(d.total)) end
+    for n in b.nets is write("  " + n.name + " rx " + sysinfo::human(n.rx_total) + " tx " + sysinfo::human(n.tx_total)) end
+    for l in libs::scan(40) is write("  hlib " + l.name + " " + l.version + " [" + l.language + "] " + l.note) end
+end
+
+;; Środowisko H# nie zwalnia stringów, więc proces rośnie w czasie. Po przekroczeniu limitu (LOS_MONITOR_MAX_MB,
+;; domyślnie 512) monitor uruchamia nową instancję i kończy starą.
+fn mem_limit_kb() -> int is
+    let e: string = env::get_or("LOS_MONITOR_MAX_MB", "512")
+    return sysinfo::num_of(e) * 1024
+end
+
+fn main() is
+    let argv: [string] = env::args()
+    for a in env::args() is
+        if a == "--dump" is
+            dump()
+            return
+        end
+    end
+
+    let sampler: sysinfo::Sampler = sysinfo::new_sampler()
+    let first: sysinfo::Snapshot = sysinfo::sample(sampler, false)
+    let mut v: View = View {
+        snap: first, tab: 0, by_mem: false, paused: false, sel: -1, theme: "dark", interval: 2000, self_kb: 0,
+        cpu_hist: [], mem_hist: [], rx_hist: [], libs: [], libs_scanned: false
+    }
+    let app: App = ui::start("LegendaryOS Monitor", 1040, 700, v.theme, v.interval)
+    let mut root: Element = build(v)
+    let limit_kb: int = mem_limit_kb()
+    let mut ticks: int = 0
+    let mut restart: bool = false
+
+    while ui::running(app) && !restart is
+        let msgs: [ui::Msg] = ui::frame(app, root)
+        let mut redraw: bool = false
+        for m in msgs is
+            if m.id == "tick" && !v.paused is
+                v.snap = sysinfo::sample(sampler, v.tab == 1)
+                v.cpu_hist = push_hist(v.cpu_hist, v.snap.cpu_pct)
+                v.mem_hist = push_hist(v.mem_hist, sysinfo::pct_f(v.snap.mem_used_kb, v.snap.mem_total_kb))
+                let mut rx: f64 = 0.0
+                for nt in v.snap.nets is rx = rx + nt.rx_rate end
+                v.rx_hist = push_hist(v.rx_hist, rx / 10485.76)
+                ticks = ticks + 1
+                if ticks % 5 == 1 is
+                    v.self_kb = sysinfo::self_rss_kb()
+                    if limit_kb > 0 && v.self_kb > limit_kb is restart = true end
+                end
+                redraw = true
+            end
+            if m.id == "tab" is
+                v.tab = m.idx
+                if v.tab == 1 && v.snap.procs.len() == 0 is v.snap = sysinfo::sample(sampler, true) end
+                if v.tab == 4 && !v.libs_scanned is
+                    v.libs = libs::scan(40)
+                    v.libs_scanned = true
+                end
+                redraw = true
+            end
+            if m.id == "sort:cpu" is
+                v.by_mem = false
+                redraw = true
+            end
+            if m.id == "sort:mem" is
+                v.by_mem = true
+                redraw = true
+            end
+            if m.id == "pause" is
+                v.paused = !v.paused
+                redraw = true
+            end
+            if m.id == "interval" is
+                if v.interval == 1000 is v.interval = 2000
+                elsif v.interval == 2000 is v.interval = 5000
+                else is v.interval = 1000 end
+                ui::set_tick(app, v.interval)
+                redraw = true
+            end
+            if m.id == "theme" is
+                v.theme = theme_next(v.theme)
+                ui::set_theme(app, v.theme)
+                redraw = true
+            end
+            if m.id == "rescan" is
+                v.libs = libs::scan(40)
+                v.libs_scanned = true
+                redraw = true
+            end
+            if m.id.starts_with("proc:row:") is
+                v.sel = sysinfo::num_of(m.id[9..m.id.len()])
+                redraw = true
+            end
+        end
+        if restart is
+            if argv.len() > 0 is process::spawn("exec " + argv[0]) end
+        elsif redraw is
+            let old: Element = root
+            root = build(v)
+            ui::drop(old)
+        end
+    end
+end
