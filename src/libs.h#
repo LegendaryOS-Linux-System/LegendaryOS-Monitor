@@ -1,0 +1,111 @@
+use "std -> option" from "option"
+use "std -> fs" from "fs"
+use "std -> env" from "env"
+use "std -> strview" from "sv"
+use "bit -> hlib" from "hlib"
+
+pub struct LibInfo is
+    pub name: string
+    pub version: string
+    pub language: string
+    pub path: string
+    pub artifacts: int
+    pub exports: int
+    pub signed: bool
+    pub ok: bool
+    pub note: string
+end
+
+fn has_sub(s: string, p: string) -> bool is
+    let v: sv::View = sv::of(s)
+    let mut i: int = 0
+    while i + p.len() <= v.len() is
+        if v.has_at(i, p) is return true end
+        i = i + 1
+    end
+    return false
+end
+
+fn ends_hlib(s: string) -> bool is
+    return s.len() > 5 && s[s.len() - 5..s.len()] == ".hlib"
+end
+
+fn already(list: [string], p: string) -> bool is
+    for x in list is
+        if x == p is return true end
+    end
+    return false
+end
+
+;; ścieżki archiwów .hlib: katalogi z hlib::search_dirs (spec §8) + drzewo ~/.hackeros/libs
+pub fn find_archives() -> [string] is
+    let mut found: [string] = []
+    let cwd: string = fs::cwd()
+    let langs: [string] = ["hsharp", "hackerscript", "hackerlang"]
+    for lang in langs is
+        for d in hlib::search_dirs(lang, cwd, "") is
+            if fs::is_dir(d) is
+                for e in fs::list_dir(d) is
+                    let mut p: string = e
+                    if !has_sub(e, "/") is p = d + "/" + e end
+                    if ends_hlib(p) && !already(found, p) is found.push(p) end
+                end
+            end
+        end
+    end
+    let home: string = env::home()
+    if home != "" && fs::is_dir(home + "/.hackeros/libs") is
+        for p in fs::walk(home + "/.hackeros/libs") is
+            if ends_hlib(p) && !has_sub(p, "/.bit/build/debug/") && !has_sub(p, "/cache/") && !already(found, p) is
+                found.push(p)
+            end
+        end
+    end
+    ;; biblioteki zależności tego projektu (libs/<nazwa>/.bit/out/*.hlib)
+    let local: string = cwd + "/libs"
+    if fs::is_dir(local) is
+        for p in fs::walk(local) is
+            if ends_hlib(p) && !has_sub(p, "/.bit/build/") && !has_sub(p, "/cache/") && !already(found, p) is
+                found.push(p)
+            end
+        end
+    end
+    return found
+end
+
+;; otwiera archiwum przez hlib::open i sprawdza je trybem strict (hlib::check_strict)
+pub fn inspect(path: string) -> LibInfo is
+    match hlib::open(path) is
+        option::Result::Ok(a) => is
+            let m = a.manifest
+            let mut info: LibInfo = LibInfo {
+                name: m.name, version: m.version, language: m.language, path: path,
+                artifacts: m.artifacts.len(), exports: m.exports.len(), signed: m.signed, ok: false, note: ""
+            }
+            match hlib::check_strict(a, "") is
+                option::Result::Ok(rep) => is
+                    info.ok = rep.ok
+                    if rep.ok is
+                        info.note = if rep.signed is "OK, podpisane" else "OK, niepodpisane" end
+                    else
+                        info.note = if rep.problems.len() > 0 is rep.problems[0] else "problem" end
+                    end
+                end
+                option::Result::Err(e) => is info.note = hlib::error_text(e) end
+            end
+            return info
+        end
+        option::Result::Err(e) => is
+            return LibInfo { name: path, version: "", language: "", path: path, artifacts: 0, exports: 0,
+                             signed: false, ok: false, note: hlib::error_text(e) }
+        end
+    end
+end
+
+pub fn scan(limit: int) -> [LibInfo] is
+    let mut out: [LibInfo] = []
+    for p in find_archives() is
+        if out.len() < limit is out.push(inspect(p)) end
+    end
+    return out
+end
